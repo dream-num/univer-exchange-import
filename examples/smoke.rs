@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::env;
     use std::fs;
     use std::path::Path;
-    use univer_exchange_import::{ABI_VERSION, abi_version, import_bytes};
+    use univer_exchange_import::{ABI_VERSION, ImportOptions, abi_version, import_bytes};
 
     let abi = abi_version();
     assert_eq!(abi, ABI_VERSION, "unexpected C ABI version: {abi}");
@@ -25,13 +25,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => ("smoke.csv".to_owned(), b"name,value\nalpha,42\n".to_vec()),
     };
 
-    let output = import_bytes(&file_name, &bytes, Some(r#"{"unitId":"smoke-unit"}"#))?;
+    let options = ImportOptions::new().with_unit_id("smoke-unit");
+    let output = import_bytes(&file_name, &bytes, &options)?;
     println!(
         "abi={abi} file={file_name} format={:?} snapshot_bytes={} metadata={} sheet_blocks={}",
-        output.format,
-        output.snapshot_json.len(),
-        output.metadata.len(),
-        output.sheet_blocks.len(),
+        output.format(),
+        output.snapshot_json().len(),
+        output.metadata_len(),
+        output.sheet_block_len(),
     );
     Ok(())
 }
@@ -39,8 +40,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(not(univer_import_linked))]
 fn main() {
     eprintln!(
-        "UNIVER_EXCHANGE_IMPORT_LIB_DIR is not set; compiled in decoder-only mode. \
-         Set UNIVER_EXCHANGE_IMPORT_LIB_DIR to an unpacked release archive and re-run."
+        "UNIVER_EXCHANGE_IMPORT_LIB_DIR is not set; compiled in unlinked mode. \
+         Set UNIVER_EXCHANGE_IMPORT_LIB_DIR to an unpacked ABI v2 release archive and re-run."
     );
     std::process::exit(2);
 }

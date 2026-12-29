@@ -1,13 +1,11 @@
-//! Safe Rust wrapper and UWIR v1 binary frame decoder for the Univer Office Import C ABI staticlib.
+//! Safe, zero-dependency Rust wrapper for the Univer Office Import C ABI v2 staticlib.
 //!
 //! This wrapper crate is licensed under Apache-2.0. The precompiled closed-source static libraries
 //! distributed via GitHub Releases are governed separately by `LICENSE-BINARY`.
 
 use std::fmt;
 
-pub const ABI_VERSION: u32 = 1;
-pub const UWIR_MAGIC: &[u8; 4] = b"UWIR";
-pub const UWIR_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_UNSUPPORTED_FORMAT: i32 = 1;
@@ -19,6 +17,7 @@ pub const STATUS_INVALID_ARG: i32 = 6;
 pub const STATUS_PANIC: i32 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 #[repr(u32)]
 pub enum ImportFormat {
     Xlsx = 0,
@@ -32,7 +31,7 @@ pub enum ImportFormat {
 }
 
 impl ImportFormat {
-    pub fn from_code(code: u32) -> Result<Self, DecodeError> {
+    pub fn from_code(code: u32) -> Result<Self, ImportError> {
         match code {
             0 => Ok(Self::Xlsx),
             1 => Ok(Self::Xls),
@@ -42,12 +41,207 @@ impl ImportFormat {
             5 => Ok(Self::Doc),
             6 => Ok(Self::Pptx),
             7 => Ok(Self::Ppt),
-            other => Err(DecodeError::InvalidFormatCode(other)),
+            other => Err(ImportError::InvalidFormatCode(other)),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xlsx => "xlsx",
+            Self::Xls => "xls",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Docx => "docx",
+            Self::Doc => "doc",
+            Self::Pptx => "pptx",
+            Self::Ppt => "ppt",
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DocxCompatibilityMode {
+    #[default]
+    Traditional,
+    Modern,
+}
+
+impl DocxCompatibilityMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Traditional => "traditional",
+            Self::Modern => "modern",
+        }
+    }
+}
+
+/// Strongly-typed options passed to `import_bytes`.
+///
+/// Unset (`None`) fields are omitted during serialization so callers that do not use newly added
+/// options remain compatible across minor staticlib builds, while setting an option unsupported by
+/// an older staticlib fails closed with `ImportStatus::InvalidArg`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    format: Option<ImportFormat>,
+    unit_id: Option<String>,
+    docx_compatibility_mode: Option<DocxCompatibilityMode>,
+    min_sheet_row_count: Option<usize>,
+    min_sheet_column_count: Option<usize>,
+    max_file_bytes: Option<usize>,
+}
+
+impl ImportOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_format(mut self, format: ImportFormat) -> Self {
+        self.format = Some(format);
+        self
+    }
+
+    pub fn with_unit_id(mut self, unit_id: impl Into<String>) -> Self {
+        self.unit_id = Some(unit_id.into());
+        self
+    }
+
+    pub fn with_docx_compatibility_mode(mut self, mode: DocxCompatibilityMode) -> Self {
+        self.docx_compatibility_mode = Some(mode);
+        self
+    }
+
+    pub fn with_min_sheet_row_count(mut self, rows: usize) -> Self {
+        self.min_sheet_row_count = Some(rows);
+        self
+    }
+
+    pub fn with_min_sheet_column_count(mut self, cols: usize) -> Self {
+        self.min_sheet_column_count = Some(cols);
+        self
+    }
+
+    pub fn with_max_file_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_file_bytes = Some(max_bytes);
+        self
+    }
+
+    pub fn format(&self) -> Option<ImportFormat> {
+        self.format
+    }
+
+    pub fn unit_id(&self) -> Option<&str> {
+        self.unit_id.as_deref()
+    }
+
+    pub fn docx_compatibility_mode(&self) -> Option<DocxCompatibilityMode> {
+        self.docx_compatibility_mode
+    }
+
+    pub fn min_sheet_row_count(&self) -> Option<usize> {
+        self.min_sheet_row_count
+    }
+
+    pub fn min_sheet_column_count(&self) -> Option<usize> {
+        self.min_sheet_column_count
+    }
+
+    pub fn max_file_bytes(&self) -> Option<usize> {
+        self.max_file_bytes
+    }
+
+    /// Serializes configured options to a compact UTF-8 JSON object for C ABI v2.
+    /// Returns an empty string when all fields are `None`.
+    pub fn to_json_string(&self) -> String {
+        let mut writer = JsonWriter::new();
+        if let Some(format) = self.format {
+            writer.write_str_field("format", format.as_str());
+        }
+        if let Some(unit_id) = self.unit_id.as_deref() {
+            writer.write_str_field("unitId", unit_id);
+        }
+        if let Some(mode) = self.docx_compatibility_mode {
+            writer.write_str_field("docxCompatibilityMode", mode.as_str());
+        }
+        if let Some(rows) = self.min_sheet_row_count {
+            writer.write_usize_field("minSheetRowCount", rows);
+        }
+        if let Some(cols) = self.min_sheet_column_count {
+            writer.write_usize_field("minSheetColumnCount", cols);
+        }
+        if let Some(max_bytes) = self.max_file_bytes {
+            writer.write_usize_field("maxFileBytes", max_bytes);
+        }
+        writer.finish()
+    }
+}
+
+struct JsonWriter {
+    buf: String,
+    has_fields: bool,
+}
+
+impl JsonWriter {
+    fn new() -> Self {
+        Self {
+            buf: String::new(),
+            has_fields: false,
+        }
+    }
+
+    fn push_key(&mut self, key: &str) {
+        if self.has_fields {
+            self.buf.push(',');
+        } else {
+            self.buf.push('{');
+            self.has_fields = true;
+        }
+        self.push_escaped_str(key);
+        self.buf.push(':');
+    }
+
+    fn push_escaped_str(&mut self, s: &str) {
+        self.buf.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => self.buf.push_str("\\\""),
+                '\\' => self.buf.push_str("\\\\"),
+                '\u{08}' => self.buf.push_str("\\b"),
+                '\u{0C}' => self.buf.push_str("\\f"),
+                '\n' => self.buf.push_str("\\n"),
+                '\r' => self.buf.push_str("\\r"),
+                '\t' => self.buf.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.buf, "\\u{:04x}", c as u32);
+                }
+                c => self.buf.push(c),
+            }
+        }
+        self.buf.push('"');
+    }
+
+    fn write_str_field(&mut self, key: &str, value: &str) {
+        self.push_key(key);
+        self.push_escaped_str(value);
+    }
+
+    fn write_usize_field(&mut self, key: &str, value: usize) {
+        use std::fmt::Write as _;
+        self.push_key(key);
+        let _ = write!(self.buf, "{value}");
+    }
+
+    fn finish(mut self) -> String {
+        if self.has_fields {
+            self.buf.push('}');
+        }
+        self.buf
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ImportStatus {
     UnsupportedFormat,
     CorruptFile,
@@ -75,55 +269,64 @@ impl ImportStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DecodeError {
-    Truncated { field: &'static str },
-    InvalidMagic([u8; 4]),
-    UnsupportedVersion(u32),
-    InvalidFormatCode(u32),
-    InvalidHasOwner(u8),
-    InvalidUtf8 { field: &'static str },
-    LengthOverflow { field: &'static str },
-    TrailingBytes(usize),
-}
-
-impl fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated { field } => write!(f, "UWIR v1 frame truncated while reading {field}"),
-            Self::InvalidMagic(m) => write!(f, "invalid UWIR magic: {m:?}"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported UWIR version: {v}"),
-            Self::InvalidFormatCode(c) => write!(f, "invalid UWIR format code: {c}"),
-            Self::InvalidHasOwner(v) => write!(f, "invalid UWIR has_owner flag: {v}"),
-            Self::InvalidUtf8 { field } => write!(f, "invalid UTF-8 in UWIR field {field}"),
-            Self::LengthOverflow { field } => write!(f, "length overflow in UWIR field {field}"),
-            Self::TrailingBytes(n) => write!(f, "unexpected {n} trailing bytes in UWIR v1 frame"),
-        }
-    }
-}
-
-impl std::error::Error for DecodeError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ImportError {
     Ffi {
         status: ImportStatus,
-        error_json: String,
+        message: String,
     },
-    Decode(DecodeError),
+    AbiVersionMismatch {
+        expected: u32,
+        actual: u32,
+    },
+    ProtocolViolation(&'static str),
+    InvalidUtf8 {
+        field: &'static str,
+    },
+    InvalidFormatCode(u32),
 }
 
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Ffi { status, error_json } => {
-                write!(f, "univer import failed ({status:?}): {error_json}")
+            Self::Ffi { status, message } => {
+                write!(f, "univer import failed ({status:?}): {message}")
             }
-            Self::Decode(err) => write!(f, "failed to decode UWIR v1 output: {err}"),
+            Self::AbiVersionMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "univer import C ABI version mismatch: wrapper expects v{expected}, linked staticlib reports v{actual}"
+                )
+            }
+            Self::ProtocolViolation(detail) => {
+                write!(f, "univer import C ABI protocol violation: {detail}")
+            }
+            Self::InvalidUtf8 { field } => {
+                write!(f, "invalid UTF-8 returned by staticlib in field {field}")
+            }
+            Self::InvalidFormatCode(code) => {
+                write!(f, "invalid format code returned by staticlib: {code}")
+            }
         }
     }
 }
 
 impl std::error::Error for ImportError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataView<'a> {
+    pub kind: &'a str,
+    pub owner_id: Option<&'a str>,
+    pub data: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SheetBlockView<'a> {
+    pub id: &'a str,
+    pub start_row: i32,
+    pub end_row: i32,
+    pub data: &'a [u8],
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataBuffer {
@@ -141,148 +344,69 @@ pub struct SheetBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedWireOutput {
+pub struct OwnedImportOutput {
     pub format: ImportFormat,
     pub snapshot_json: String,
     pub metadata: Vec<MetadataBuffer>,
     pub sheet_blocks: Vec<SheetBlock>,
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+impl OwnedImportOutput {
+    pub fn metadata_view(&self, index: usize) -> Option<MetadataView<'_>> {
+        let item = self.metadata.get(index)?;
+        Some(MetadataView {
+            kind: item.kind.as_str(),
+            owner_id: item.owner_id.as_deref(),
+            data: item.data.as_slice(),
+        })
     }
 
-    fn take(&mut self, n: usize, field: &'static str) -> Result<&'a [u8], DecodeError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or(DecodeError::LengthOverflow { field })?;
-        if end > self.bytes.len() {
-            return Err(DecodeError::Truncated { field });
-        }
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
+    pub fn sheet_block_view(&self, index: usize) -> Option<SheetBlockView<'_>> {
+        let block = self.sheet_blocks.get(index)?;
+        Some(SheetBlockView {
+            id: block.id.as_str(),
+            start_row: block.start_row,
+            end_row: block.end_row,
+            data: block.data.as_slice(),
+        })
     }
-
-    fn read_u8(&mut self, field: &'static str) -> Result<u8, DecodeError> {
-        Ok(self.take(1, field)?[0])
-    }
-
-    fn read_u32(&mut self, field: &'static str) -> Result<u32, DecodeError> {
-        let raw: [u8; 4] = self.take(4, field)?.try_into().unwrap();
-        Ok(u32::from_le_bytes(raw))
-    }
-
-    fn read_i32(&mut self, field: &'static str) -> Result<i32, DecodeError> {
-        let raw: [u8; 4] = self.take(4, field)?.try_into().unwrap();
-        Ok(i32::from_le_bytes(raw))
-    }
-
-    fn read_u64_usize(&mut self, field: &'static str) -> Result<usize, DecodeError> {
-        let raw: [u8; 8] = self.take(8, field)?.try_into().unwrap();
-        usize::try_from(u64::from_le_bytes(raw)).map_err(|_| DecodeError::LengthOverflow { field })
-    }
-
-    fn read_string_u32(&mut self, field: &'static str) -> Result<String, DecodeError> {
-        let len = usize::try_from(self.read_u32(field)?)
-            .map_err(|_| DecodeError::LengthOverflow { field })?;
-        let raw = self.take(len, field)?;
-        std::str::from_utf8(raw)
-            .map(str::to_owned)
-            .map_err(|_| DecodeError::InvalidUtf8 { field })
-    }
-}
-
-/// Decodes a UWIR v1 little-endian binary frame returned by `univer_import_bytes`.
-pub fn decode_uwir_v1(frame: &[u8]) -> Result<DecodedWireOutput, DecodeError> {
-    let mut cur = Cursor::new(frame);
-
-    let magic: [u8; 4] = cur.take(4, "magic")?.try_into().unwrap();
-    if &magic != UWIR_MAGIC {
-        return Err(DecodeError::InvalidMagic(magic));
-    }
-
-    let version = cur.read_u32("version")?;
-    if version != UWIR_VERSION {
-        return Err(DecodeError::UnsupportedVersion(version));
-    }
-
-    let format = ImportFormat::from_code(cur.read_u32("format")?)?;
-
-    let snapshot_len = cur.read_u64_usize("snapshot_json_len")?;
-    let snapshot_raw = cur.take(snapshot_len, "snapshot_json")?;
-    let snapshot_json = std::str::from_utf8(snapshot_raw)
-        .map(str::to_owned)
-        .map_err(|_| DecodeError::InvalidUtf8 {
-            field: "snapshot_json",
-        })?;
-
-    let metadata_count = cur.read_u32("metadata_count")? as usize;
-    let mut metadata = Vec::with_capacity(metadata_count.min(1024));
-    for _ in 0..metadata_count {
-        let kind = cur.read_string_u32("metadata.kind")?;
-        let has_owner = cur.read_u8("metadata.has_owner")?;
-        let owner_id = match has_owner {
-            0 => None,
-            1 => Some(cur.read_string_u32("metadata.owner_id")?),
-            other => return Err(DecodeError::InvalidHasOwner(other)),
-        };
-        let data_len = cur.read_u64_usize("metadata.data_len")?;
-        let data = cur.take(data_len, "metadata.data")?.to_vec();
-        metadata.push(MetadataBuffer {
-            kind,
-            owner_id,
-            data,
-        });
-    }
-
-    let sheet_block_count = cur.read_u32("sheet_block_count")? as usize;
-    let mut sheet_blocks = Vec::with_capacity(sheet_block_count.min(1024));
-    for _ in 0..sheet_block_count {
-        let id = cur.read_string_u32("sheet_block.id")?;
-        let start_row = cur.read_i32("sheet_block.start_row")?;
-        let end_row = cur.read_i32("sheet_block.end_row")?;
-        let data_len = cur.read_u64_usize("sheet_block.data_len")?;
-        let data = cur.take(data_len, "sheet_block.data")?.to_vec();
-        sheet_blocks.push(SheetBlock {
-            id,
-            start_row,
-            end_row,
-            data,
-        });
-    }
-
-    let remaining = frame.len() - cur.pos;
-    if remaining != 0 {
-        return Err(DecodeError::TrailingBytes(remaining));
-    }
-
-    Ok(DecodedWireOutput {
-        format,
-        snapshot_json,
-        metadata,
-        sheet_blocks,
-    })
 }
 
 #[cfg(univer_import_linked)]
 mod ffi {
+    use std::mem::MaybeUninit;
+    use std::ptr::{self, NonNull};
+
     use super::*;
 
     #[repr(C)]
     pub struct UniverImportResult {
-        pub status: i32,
-        pub payload_ptr: *mut u8,
-        pub payload_len: usize,
-        pub error_ptr: *mut u8,
-        pub error_len: usize,
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct UniverBytesView {
+        pub ptr: *const u8,
+        pub len: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct UniverMetadataView {
+        pub kind: UniverBytesView,
+        pub owner_id: UniverBytesView,
+        pub data: UniverBytesView,
+        pub has_owner_id: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct UniverSheetBlockView {
+        pub id: UniverBytesView,
+        pub start_row: i32,
+        pub end_row: i32,
+        pub data: UniverBytesView,
     }
 
     unsafe extern "C" {
@@ -292,24 +416,207 @@ mod ffi {
             file_name_len: usize,
             data_ptr: *const u8,
             data_len: usize,
-            options_ptr: *const u8,
-            options_len: usize,
-        ) -> UniverImportResult;
-        pub fn univer_import_free(result: UniverImportResult);
+            options_json_ptr: *const u8,
+            options_json_len: usize,
+            out_result: *mut *mut UniverImportResult,
+        ) -> i32;
+        pub fn univer_import_result_status(result: *const UniverImportResult) -> i32;
+        pub fn univer_import_result_error_message(
+            result: *const UniverImportResult,
+            out_msg: *mut UniverBytesView,
+        ) -> i32;
+        pub fn univer_import_result_format(
+            result: *const UniverImportResult,
+            out_format: *mut u32,
+        ) -> i32;
+        pub fn univer_import_result_snapshot_json(
+            result: *const UniverImportResult,
+            out_json: *mut UniverBytesView,
+        ) -> i32;
+        pub fn univer_import_result_metadata_count(result: *const UniverImportResult) -> usize;
+        pub fn univer_import_result_metadata_at(
+            result: *const UniverImportResult,
+            index: usize,
+            out_item: *mut UniverMetadataView,
+        ) -> i32;
+        pub fn univer_import_result_sheet_block_count(result: *const UniverImportResult) -> usize;
+        pub fn univer_import_result_sheet_block_at(
+            result: *const UniverImportResult,
+            index: usize,
+            out_block: *mut UniverSheetBlockView,
+        ) -> i32;
+        pub fn univer_import_result_free(result: *mut UniverImportResult);
     }
 
-    struct ResultGuard(UniverImportResult);
+    fn slice_from_view<'a>(
+        view: UniverBytesView,
+        field: &'static str,
+    ) -> Result<&'a [u8], ImportError> {
+        if view.len == 0 {
+            return Ok(&[]);
+        }
+        if view.ptr.is_null() {
+            return Err(ImportError::ProtocolViolation(field));
+        }
+        if view.len > isize::MAX as usize {
+            return Err(ImportError::ProtocolViolation(field));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(view.ptr, view.len) })
+    }
 
-    impl Drop for ResultGuard {
+    fn str_from_view<'a>(
+        view: UniverBytesView,
+        field: &'static str,
+    ) -> Result<&'a str, ImportError> {
+        let bytes = slice_from_view(view, field)?;
+        std::str::from_utf8(bytes).map_err(|_| ImportError::InvalidUtf8 { field })
+    }
+
+    struct RawHandleGuard(NonNull<UniverImportResult>);
+
+    impl Drop for RawHandleGuard {
         fn drop(&mut self) {
-            unsafe {
-                univer_import_free(UniverImportResult {
-                    status: self.0.status,
-                    payload_ptr: self.0.payload_ptr,
-                    payload_len: self.0.payload_len,
-                    error_ptr: self.0.error_ptr,
-                    error_len: self.0.error_len,
-                });
+            unsafe { univer_import_result_free(self.0.as_ptr()) };
+        }
+    }
+
+    /// Zero-copy RAII handle owning an immutable C ABI v2 `UniverImportResult`.
+    ///
+    /// Borrows `snapshot_json`, `metadata`, and `sheet_blocks` directly from the staticlib buffer
+    /// without intermediate copies. Dropping `ImportOutput` releases the underlying native handle.
+    pub struct ImportOutput {
+        handle: RawHandleGuard,
+        format: ImportFormat,
+        snapshot_view: UniverBytesView,
+        metadata_len: usize,
+        sheet_block_len: usize,
+    }
+
+    // Safety: the C ABI v2 header guarantees UniverImportResult is immutable once returned
+    // and safe for concurrent read-only access across threads until univer_import_result_free().
+    unsafe impl Send for ImportOutput {}
+    unsafe impl Sync for ImportOutput {}
+
+    impl fmt::Debug for ImportOutput {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ImportOutput")
+                .field("format", &self.format)
+                .field("snapshot_json_len", &self.snapshot_view.len)
+                .field("metadata_len", &self.metadata_len)
+                .field("sheet_block_len", &self.sheet_block_len)
+                .finish()
+        }
+    }
+
+    impl ImportOutput {
+        pub fn format(&self) -> ImportFormat {
+            self.format
+        }
+
+        pub fn snapshot_json(&self) -> &str {
+            let bytes = if self.snapshot_view.len == 0 {
+                &[]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(self.snapshot_view.ptr, self.snapshot_view.len)
+                }
+            };
+            std::str::from_utf8(bytes)
+                .expect("snapshot_json validated at ImportOutput construction")
+        }
+
+        pub fn metadata_len(&self) -> usize {
+            self.metadata_len
+        }
+
+        pub fn metadata(&self, index: usize) -> Option<MetadataView<'_>> {
+            if index >= self.metadata_len {
+                return None;
+            }
+            let mut raw = MaybeUninit::<UniverMetadataView>::uninit();
+            let status = unsafe {
+                univer_import_result_metadata_at(self.handle.0.as_ptr(), index, raw.as_mut_ptr())
+            };
+            if status != STATUS_OK {
+                return None;
+            }
+            let raw = unsafe { raw.assume_init() };
+            let kind = str_from_view(raw.kind, "metadata.kind").ok()?;
+            let owner_id = if raw.has_owner_id != 0 {
+                Some(str_from_view(raw.owner_id, "metadata.owner_id").ok()?)
+            } else {
+                None
+            };
+            let data = slice_from_view(raw.data, "metadata.data").ok()?;
+            Some(MetadataView {
+                kind,
+                owner_id,
+                data,
+            })
+        }
+
+        pub fn metadata_iter(&self) -> impl ExactSizeIterator<Item = MetadataView<'_>> + '_ {
+            (0..self.metadata_len).map(|i| {
+                self.metadata(i)
+                    .expect("metadata entry validated at ImportOutput construction")
+            })
+        }
+
+        pub fn sheet_block_len(&self) -> usize {
+            self.sheet_block_len
+        }
+
+        pub fn sheet_block(&self, index: usize) -> Option<SheetBlockView<'_>> {
+            if index >= self.sheet_block_len {
+                return None;
+            }
+            let mut raw = MaybeUninit::<UniverSheetBlockView>::uninit();
+            let status = unsafe {
+                univer_import_result_sheet_block_at(self.handle.0.as_ptr(), index, raw.as_mut_ptr())
+            };
+            if status != STATUS_OK {
+                return None;
+            }
+            let raw = unsafe { raw.assume_init() };
+            let id = str_from_view(raw.id, "sheet_block.id").ok()?;
+            let data = slice_from_view(raw.data, "sheet_block.data").ok()?;
+            Some(SheetBlockView {
+                id,
+                start_row: raw.start_row,
+                end_row: raw.end_row,
+                data,
+            })
+        }
+
+        pub fn sheet_blocks_iter(&self) -> impl ExactSizeIterator<Item = SheetBlockView<'_>> + '_ {
+            (0..self.sheet_block_len).map(|i| {
+                self.sheet_block(i)
+                    .expect("sheet_block entry validated at ImportOutput construction")
+            })
+        }
+
+        /// Copies all borrowed views into an independent owned structure.
+        pub fn to_owned_output(&self) -> OwnedImportOutput {
+            OwnedImportOutput {
+                format: self.format,
+                snapshot_json: self.snapshot_json().to_owned(),
+                metadata: self
+                    .metadata_iter()
+                    .map(|m| MetadataBuffer {
+                        kind: m.kind.to_owned(),
+                        owner_id: m.owner_id.map(str::to_owned),
+                        data: m.data.to_vec(),
+                    })
+                    .collect(),
+                sheet_blocks: self
+                    .sheet_blocks_iter()
+                    .map(|b| SheetBlock {
+                        id: b.id.to_owned(),
+                        start_row: b.start_row,
+                        end_row: b.end_row,
+                        data: b.data.to_vec(),
+                    })
+                    .collect(),
             }
         }
     }
@@ -323,148 +630,286 @@ mod ffi {
     pub fn import_bytes(
         file_name: &str,
         data: &[u8],
-        options_json: Option<&str>,
-    ) -> Result<DecodedWireOutput, ImportError> {
+        options: &ImportOptions,
+    ) -> Result<ImportOutput, ImportError> {
+        let actual_abi = abi_version();
+        if actual_abi != ABI_VERSION {
+            return Err(ImportError::AbiVersionMismatch {
+                expected: ABI_VERSION,
+                actual: actual_abi,
+            });
+        }
+
         let name_bytes = file_name.as_bytes();
-        let (opt_ptr, opt_len) = match options_json {
-            Some(s) if !s.is_empty() => (s.as_bytes().as_ptr(), s.len()),
-            _ => (std::ptr::null(), 0),
+        let (name_ptr, name_len) = if name_bytes.is_empty() {
+            (ptr::null(), 0)
+        } else {
+            (name_bytes.as_ptr(), name_bytes.len())
         };
         let (data_ptr, data_len) = if data.is_empty() {
-            (std::ptr::null(), 0)
+            (ptr::null(), 0)
         } else {
             (data.as_ptr(), data.len())
         };
+        let options_json = options.to_json_string();
+        let (opt_ptr, opt_len) = if options_json.is_empty() {
+            (ptr::null(), 0)
+        } else {
+            (options_json.as_bytes().as_ptr(), options_json.len())
+        };
 
-        let raw = unsafe {
+        let mut raw_ptr: *mut UniverImportResult = ptr::null_mut();
+        let status = unsafe {
             univer_import_bytes(
-                name_bytes.as_ptr(),
-                name_bytes.len(),
+                name_ptr,
+                name_len,
                 data_ptr,
                 data_len,
                 opt_ptr,
                 opt_len,
+                &mut raw_ptr,
             )
         };
-        let guard = ResultGuard(raw);
 
-        if guard.0.status == STATUS_OK {
-            let payload = if guard.0.payload_ptr.is_null() || guard.0.payload_len == 0 {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(guard.0.payload_ptr, guard.0.payload_len) }
+        let Some(non_null) = NonNull::new(raw_ptr) else {
+            if status == STATUS_OK {
+                return Err(ImportError::ProtocolViolation(
+                    "univer_import_bytes returned OK with NULL result handle",
+                ));
+            }
+            return Err(ImportError::Ffi {
+                status: ImportStatus::from_code(status),
+                message: "import failed without diagnostic handle".to_owned(),
+            });
+        };
+        let handle = RawHandleGuard(non_null);
+
+        if status != STATUS_OK {
+            let mut msg_view = MaybeUninit::<UniverBytesView>::uninit();
+            let msg_status = unsafe {
+                univer_import_result_error_message(handle.0.as_ptr(), msg_view.as_mut_ptr())
             };
-            decode_uwir_v1(payload).map_err(ImportError::Decode)
-        } else {
-            let err_bytes = if guard.0.error_ptr.is_null() || guard.0.error_len == 0 {
-                &[]
+            let message = if msg_status == STATUS_OK {
+                let view = unsafe { msg_view.assume_init() };
+                match slice_from_view(view, "error_message") {
+                    Ok(bytes) if !bytes.is_empty() => String::from_utf8_lossy(bytes).into_owned(),
+                    _ => "import failed".to_owned(),
+                }
             } else {
-                unsafe { std::slice::from_raw_parts(guard.0.error_ptr, guard.0.error_len) }
+                "import failed (unable to read diagnostic message)".to_owned()
             };
-            let error_json = String::from_utf8_lossy(err_bytes).into_owned();
-            Err(ImportError::Ffi {
-                status: ImportStatus::from_code(guard.0.status),
-                error_json,
-            })
+            return Err(ImportError::Ffi {
+                status: ImportStatus::from_code(status),
+                message,
+            });
         }
+
+        let handle_status = unsafe { univer_import_result_status(handle.0.as_ptr()) };
+        if handle_status != STATUS_OK {
+            return Err(ImportError::ProtocolViolation(
+                "univer_import_result_status disagrees with OK return status",
+            ));
+        }
+
+        let mut format_code = 0u32;
+        if unsafe { univer_import_result_format(handle.0.as_ptr(), &mut format_code) } != STATUS_OK
+        {
+            return Err(ImportError::ProtocolViolation(
+                "univer_import_result_format failed on OK handle",
+            ));
+        }
+        let format = ImportFormat::from_code(format_code)?;
+
+        let mut snap_view = MaybeUninit::<UniverBytesView>::uninit();
+        if unsafe { univer_import_result_snapshot_json(handle.0.as_ptr(), snap_view.as_mut_ptr()) }
+            != STATUS_OK
+        {
+            return Err(ImportError::ProtocolViolation(
+                "univer_import_result_snapshot_json failed on OK handle",
+            ));
+        }
+        let snapshot_view = unsafe { snap_view.assume_init() };
+        let _ = str_from_view(snapshot_view, "snapshot_json")?;
+
+        let metadata_len = unsafe { univer_import_result_metadata_count(handle.0.as_ptr()) };
+        for i in 0..metadata_len {
+            let mut raw = MaybeUninit::<UniverMetadataView>::uninit();
+            if unsafe { univer_import_result_metadata_at(handle.0.as_ptr(), i, raw.as_mut_ptr()) }
+                != STATUS_OK
+            {
+                return Err(ImportError::ProtocolViolation(
+                    "univer_import_result_metadata_at failed within count",
+                ));
+            }
+            let raw = unsafe { raw.assume_init() };
+            let _ = str_from_view(raw.kind, "metadata.kind")?;
+            if raw.has_owner_id != 0 {
+                let _ = str_from_view(raw.owner_id, "metadata.owner_id")?;
+            }
+            let _ = slice_from_view(raw.data, "metadata.data")?;
+        }
+
+        let sheet_block_len = unsafe { univer_import_result_sheet_block_count(handle.0.as_ptr()) };
+        for i in 0..sheet_block_len {
+            let mut raw = MaybeUninit::<UniverSheetBlockView>::uninit();
+            if unsafe {
+                univer_import_result_sheet_block_at(handle.0.as_ptr(), i, raw.as_mut_ptr())
+            } != STATUS_OK
+            {
+                return Err(ImportError::ProtocolViolation(
+                    "univer_import_result_sheet_block_at failed within count",
+                ));
+            }
+            let raw = unsafe { raw.assume_init() };
+            let _ = str_from_view(raw.id, "sheet_block.id")?;
+            let _ = slice_from_view(raw.data, "sheet_block.data")?;
+        }
+
+        Ok(ImportOutput {
+            handle,
+            format,
+            snapshot_view,
+            metadata_len,
+            sheet_block_len,
+        })
     }
 }
 
 #[cfg(univer_import_linked)]
-pub use ffi::{abi_version, import_bytes};
+pub use ffi::{ImportOutput, abi_version, import_bytes};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn encode_test_frame(
-        format: u32,
-        snapshot_json: &str,
-        metadata: &[(&str, Option<&str>, &[u8])],
-        sheet_blocks: &[(&str, i32, i32, &[u8])],
-    ) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(UWIR_MAGIC);
-        buf.extend_from_slice(&UWIR_VERSION.to_le_bytes());
-        buf.extend_from_slice(&format.to_le_bytes());
-        buf.extend_from_slice(&(snapshot_json.len() as u64).to_le_bytes());
-        buf.extend_from_slice(snapshot_json.as_bytes());
-
-        buf.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
-        for (kind, owner, data) in metadata {
-            buf.extend_from_slice(&(kind.len() as u32).to_le_bytes());
-            buf.extend_from_slice(kind.as_bytes());
-            match owner {
-                Some(id) => {
-                    buf.push(1);
-                    buf.extend_from_slice(&(id.len() as u32).to_le_bytes());
-                    buf.extend_from_slice(id.as_bytes());
-                }
-                None => buf.push(0),
-            }
-            buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
-            buf.extend_from_slice(data);
-        }
-
-        buf.extend_from_slice(&(sheet_blocks.len() as u32).to_le_bytes());
-        for (id, start_row, end_row, data) in sheet_blocks {
-            buf.extend_from_slice(&(id.len() as u32).to_le_bytes());
-            buf.extend_from_slice(id.as_bytes());
-            buf.extend_from_slice(&start_row.to_le_bytes());
-            buf.extend_from_slice(&end_row.to_le_bytes());
-            buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
-            buf.extend_from_slice(data);
-        }
-        buf
+    #[test]
+    fn default_options_serialize_to_empty_string() {
+        let opts = ImportOptions::default();
+        assert_eq!(opts.to_json_string(), "");
+        assert_eq!(opts.format(), None);
+        assert_eq!(opts.unit_id(), None);
     }
 
     #[test]
-    fn round_trip_uwir_v1_with_owner_and_sheet_blocks() {
-        let frame = encode_test_frame(
-            ImportFormat::Xlsx as u32,
-            r#"{"id":"u1"}"#,
-            &[
-                ("workbook", None, b"meta-a"),
-                ("sheet", Some("s1"), b"meta-b"),
+    fn all_options_serialize_to_expected_camel_case_json() {
+        let opts = ImportOptions::new()
+            .with_format(ImportFormat::Csv)
+            .with_unit_id("wb-1")
+            .with_docx_compatibility_mode(DocxCompatibilityMode::Modern)
+            .with_min_sheet_row_count(100)
+            .with_min_sheet_column_count(20)
+            .with_max_file_bytes(4096);
+
+        assert_eq!(opts.format(), Some(ImportFormat::Csv));
+        assert_eq!(opts.unit_id(), Some("wb-1"));
+        assert_eq!(
+            opts.docx_compatibility_mode(),
+            Some(DocxCompatibilityMode::Modern)
+        );
+        assert_eq!(opts.min_sheet_row_count(), Some(100));
+        assert_eq!(opts.min_sheet_column_count(), Some(20));
+        assert_eq!(opts.max_file_bytes(), Some(4096));
+
+        assert_eq!(
+            opts.to_json_string(),
+            r#"{"format":"csv","unitId":"wb-1","docxCompatibilityMode":"modern","minSheetRowCount":100,"minSheetColumnCount":20,"maxFileBytes":4096}"#
+        );
+    }
+
+    #[test]
+    fn json_writer_escapes_rfc8259_characters_and_preserves_zero_or_blank_values() {
+        let opts = ImportOptions::new()
+            .with_unit_id("a\"b\\c\nd\re\tf\u{0000}\u{001f}中文")
+            .with_max_file_bytes(0);
+        assert_eq!(
+            opts.to_json_string(),
+            r#"{"unitId":"a\"b\\c\nd\re\tf\u0000\u001f中文","maxFileBytes":0}"#
+        );
+
+        let blank = ImportOptions::new().with_unit_id("   ");
+        assert_eq!(blank.to_json_string(), r#"{"unitId":"   "}"#);
+    }
+
+    #[test]
+    fn owned_output_provides_zero_copy_views_without_linking() {
+        let owned = OwnedImportOutput {
+            format: ImportFormat::Xlsx,
+            snapshot_json: r#"{"id":"u1"}"#.to_owned(),
+            metadata: vec![
+                MetadataBuffer {
+                    kind: "workbook".to_owned(),
+                    owner_id: None,
+                    data: vec![1, 2],
+                },
+                MetadataBuffer {
+                    kind: "worksheet".to_owned(),
+                    owner_id: Some(String::new()),
+                    data: vec![],
+                },
             ],
-            &[("blk-0", -1, 100, b"cells")],
+            sheet_blocks: vec![SheetBlock {
+                id: "b0".to_owned(),
+                start_row: 0,
+                end_row: 10,
+                data: b"{}".to_vec(),
+            }],
+        };
+
+        assert_eq!(
+            owned.metadata_view(0),
+            Some(MetadataView {
+                kind: "workbook",
+                owner_id: None,
+                data: &[1, 2],
+            })
         );
-        let decoded = decode_uwir_v1(&frame).expect("valid UWIR v1 frame");
-        assert_eq!(decoded.format, ImportFormat::Xlsx);
-        assert_eq!(decoded.snapshot_json, r#"{"id":"u1"}"#);
-        assert_eq!(decoded.metadata.len(), 2);
-        assert_eq!(decoded.metadata[0].owner_id, None);
-        assert_eq!(decoded.metadata[1].owner_id.as_deref(), Some("s1"));
-        assert_eq!(decoded.sheet_blocks.len(), 1);
-        assert_eq!(decoded.sheet_blocks[0].start_row, -1);
-        assert_eq!(decoded.sheet_blocks[0].end_row, 100);
-        assert_eq!(decoded.sheet_blocks[0].data, b"cells");
+        assert_eq!(
+            owned.metadata_view(1),
+            Some(MetadataView {
+                kind: "worksheet",
+                owner_id: Some(""),
+                data: &[],
+            })
+        );
+        assert_eq!(owned.metadata_view(2), None);
+        assert_eq!(
+            owned.sheet_block_view(0),
+            Some(SheetBlockView {
+                id: "b0",
+                start_row: 0,
+                end_row: 10,
+                data: b"{}",
+            })
+        );
+        assert_eq!(owned.sheet_block_view(1), None);
     }
 
     #[test]
-    fn rejects_invalid_magic_and_trailing_bytes() {
-        let mut frame = encode_test_frame(ImportFormat::Csv as u32, "{}", &[], &[]);
-        frame.push(0xFF);
-        assert_eq!(decode_uwir_v1(&frame), Err(DecodeError::TrailingBytes(1)));
-
-        let bad = b"NOPE\x01\x00\x00\x00";
+    fn format_status_and_error_display_cover_all_variants() {
+        for (code, expected) in [
+            (0, ImportFormat::Xlsx),
+            (1, ImportFormat::Xls),
+            (2, ImportFormat::Csv),
+            (3, ImportFormat::Tsv),
+            (4, ImportFormat::Docx),
+            (5, ImportFormat::Doc),
+            (6, ImportFormat::Pptx),
+            (7, ImportFormat::Ppt),
+        ] {
+            assert_eq!(ImportFormat::from_code(code), Ok(expected));
+        }
         assert_eq!(
-            decode_uwir_v1(bad),
-            Err(DecodeError::InvalidMagic(*b"NOPE"))
+            ImportFormat::from_code(99),
+            Err(ImportError::InvalidFormatCode(99))
         );
-    }
+        assert_eq!(ImportStatus::from_code(6), ImportStatus::InvalidArg);
+        assert_eq!(ImportStatus::from_code(99), ImportStatus::Unknown(99));
 
-    #[test]
-    fn rejects_invalid_has_owner_and_format() {
-        let bad_fmt = encode_test_frame(99, "{}", &[], &[]);
-        assert_eq!(
-            decode_uwir_v1(&bad_fmt),
-            Err(DecodeError::InvalidFormatCode(99))
-        );
-
-        let mut frame = encode_test_frame(0, "{}", &[("k", None, b"x")], &[]);
-        // Locate has_owner byte: 4+4+4+8+2 + 4 + 4 + 1 = offset 31
-        frame[31] = 2;
-        assert_eq!(decode_uwir_v1(&frame), Err(DecodeError::InvalidHasOwner(2)));
+        let mismatch = ImportError::AbiVersionMismatch {
+            expected: 2,
+            actual: 1,
+        };
+        assert!(mismatch.to_string().contains("v2"));
+        assert!(mismatch.to_string().contains("v1"));
     }
 }

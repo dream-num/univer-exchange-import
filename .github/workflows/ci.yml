@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   rust-wrapper:
-    name: Rust wrapper fmt & test
+    name: Rust wrapper & C ABI v2 header checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -27,5 +27,16 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Run UWIR v1 decoder unit tests
+      - name: Run wrapper & options serializer unit tests
         run: cargo test --all-targets
+      - name: Typecheck linked FFI wrapper and smoke example
+        env:
+          RUSTFLAGS: --cfg univer_import_linked
+        run: cargo check --all-targets
+      - name: Validate C99 and C++17 header syntax and include guards
+        run: |
+          set -euo pipefail
+          printf '#include "univer_exchange_import.h"\n#include "univer_exchange_import.h"\n' \
+            | cc -std=c99 -Wall -Wextra -Werror -Wpedantic -I include -x c -fsyntax-only -
+          printf '#include "univer_exchange_import.h"\n#include "univer_exchange_import.h"\n' \
+            | c++ -std=c++17 -Wall -Wextra -Werror -Wpedantic -I include -x c++ -fsyntax-only -
