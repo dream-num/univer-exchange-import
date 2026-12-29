@@ -38,6 +38,11 @@ fn main() {
                 println!("cargo:rustc-link-lib={lib}");
             }
         }
+        "macos" => {
+            for lib in ["bz2", "lzma"] {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
         _ => {}
     }
 }
