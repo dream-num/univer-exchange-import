@@ -137,7 +137,7 @@ Failures return `Err(ImportError::Ffi { status, error_json })`, where `error_jso
 
 ## C ABI v1 Surface (Non-Rust Consumers)
 
-Only 3 symbols are exported (see [`include/univer_exchange_import.h`](./include/univer_exchange_import.h)):
+The public C ABI surface consists of 3 entry symbols (see [`include/univer_exchange_import.h`](./include/univer_exchange_import.h)); all internal symbols are localized or namespace-isolated (`___univer_ffi_*` on macOS, `rust_eh_personality` isolated on Windows) so they do not collide with host Rust/C libraries (consumers linking into executables/dylibs with `-Wl,-no_exported_symbols` or an explicit export list expose no internal symbols):
 
 - `uint32_t univer_import_abi_version(void)` — returns `1`.
 - `UniverImportResult univer_import_bytes(...)` — imports raw Office bytes into a UWIR v1 little-endian binary frame.
