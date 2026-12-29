@@ -37,13 +37,30 @@ jobs:
           curl -fsSL "${base}/SHA256SUMS" -o SHA256SUMS
           test -s SHA256SUMS || { echo "::error::Empty SHA256SUMS"; exit 1; }
           count=0
+          seen=""
           while read -r _hash filename; do
             [ -n "${filename:-}" ] || continue
             [[ "$filename" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Unsafe filename in SHA256SUMS: $filename"; exit 1; }
+            case " $seen " in
+              *" $filename "*) echo "::error::Duplicate filename in SHA256SUMS: $filename"; exit 1 ;;
+            esac
+            seen="$seen $filename"
             curl -fsSL "${base}/${filename}" -o "$filename"
             count=$((count + 1))
           done < SHA256SUMS
           [ "$count" -eq 7 ] || { echo "::error::Expected 7 files in SHA256SUMS, found $count"; exit 1; }
+          for pat in \
+            '-linux-x86_64\.tar\.xz$' \
+            '-linux-aarch64\.tar\.xz$' \
+            '-macos-aarch64\.tar\.xz$' \
+            '-macos-x86_64\.tar\.xz$' \
+            '-windows-x86_64\.zip$' \
+            '-windows-aarch64\.zip$' \
+            '^univer_exchange_import\.h$'
+          do
+            matches=$(awk '{print $2}' SHA256SUMS | grep -Ec "$pat" || true)
+            [ "$matches" -eq 1 ] || { echo "::error::Expected 1 entry matching /$pat/ in SHA256SUMS, found $matches"; exit 1; }
+          done
           sha256sum -c SHA256SUMS
 
   verify-platform:
@@ -81,6 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
           persist-credentials: false
 
       - uses: actions/setup-python@v6
@@ -114,12 +132,8 @@ jobs:
 
           curl -fsSL "${base}/${archive}" -o "$dl/$archive"
           expected_hash=$(awk -v f="$archive" '$2 == f { print $1 }' "$dl/SHA256SUMS")
-          if command -v sha256sum >/dev/null 2>&1; then
-            actual_hash=$(sha256sum "$dl/$archive" | awk '{print $1}')
-          else
-            actual_hash=$(shasum -a 256 "$dl/$archive" | awk '{print $1}')
-          fi
-          [ "$actual_hash" = "$expected_hash" ] || { echo "::error::SHA-256 mismatch for $archive"; exit 1; }
+          actual_hash=$(python -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$dl/$archive")
+          [ "$actual_hash" = "$expected_hash" ] || { echo "::error::SHA-256 mismatch for $archive (expected=$expected_hash actual=$actual_hash)"; exit 1; }
 
           if [ "$TARGET_OS" = "windows" ]; then
             python -m zipfile -e "$dl/$archive" "$dest"
@@ -175,11 +189,9 @@ jobs:
             fi
           fi
 
-      - name: Verify macOS Mach-O headers, zero bitcode, and C ABI symbol isolation
+      - name: Verify macOS Mach-O headers, zero bitcode, and symbol isolation
         if: ${{ matrix.os == 'macos' }}
         shell: bash
-        env:
-          MACOS_ARCH: ${{ matrix.macos_arch }}
         run: |
           set -euo pipefail
           lib="$RUNNER_TEMP/ffi/libuniver_exchange_import_ffi.a"
@@ -199,6 +211,33 @@ jobs:
           print(f"Verified macOS minos <= 13.0.0 (max={max_minos}, entries={len(matches)})")
           EOF
 
+          nm_file="$RUNNER_TEMP/nm.txt"
+          nm -g --defined-only "$lib" > "$nm_file"
+          python - "$nm_file" << 'EOF'
+          import collections, pathlib, re, sys
+          abi = {"_univer_import_abi_version", "_univer_import_bytes", "_univer_import_free"}
+          syms = []
+          for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
+              m = re.match(r"^[0-9a-fA-F]+\s+[A-Za-z]\s+(\S+)$", line.strip())
+              if m:
+                  syms.append(m.group(1))
+          dups = sorted(s for s, c in collections.Counter(syms).items() if c > 1)
+          assert not dups, f"Duplicate global symbols: {dups[:10]}"
+          missing = sorted(abi - set(syms))
+          assert not missing, f"Missing ABI symbols: {missing}"
+          unisolated = sorted(s for s in set(syms) if s not in abi and not s.startswith("___univer_ffi_"))
+          assert not unisolated, f"Unisolated global symbols: {unisolated[:10]}"
+          print(f"Verified macOS symbol isolation (abi=3, isolated_internal={len(syms) - len(abi)}, duplicates=0)")
+          EOF
+
+      - name: Link and run macOS C ABI symbol-collision smoke test
+        if: ${{ matrix.os == 'macos' }}
+        shell: bash
+        env:
+          MACOS_ARCH: ${{ matrix.macos_arch }}
+        run: |
+          set -euo pipefail
+          lib="$RUNNER_TEMP/ffi/libuniver_exchange_import_ffi.a"
           cat > "$RUNNER_TEMP/c_abi_smoke.c" << 'EOF'
           #include <stdio.h>
           #include <stdint.h>
