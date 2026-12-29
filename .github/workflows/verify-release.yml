@@ -1,0 +1,225 @@
+name: Verify Release Binaries
+
+on:
+  release:
+    types: [published, prereleased]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to verify (e.g. v1.7.0 or insiders)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: ${{ (github.event.release.tag_name || inputs.tag) == 'insiders' }}
+
+jobs:
+  verify-manifest:
+    name: Verify 6-platform SHA256SUMS manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download all release assets and verify SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid release tag: $RELEASE_TAG"; exit 1; }
+          dir="$RUNNER_TEMP/manifest"
+          mkdir -p "$dir"
+          cd "$dir"
+          base="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+          curl -fsSL "${base}/SHA256SUMS" -o SHA256SUMS
+          test -s SHA256SUMS || { echo "::error::Empty SHA256SUMS"; exit 1; }
+          count=0
+          while read -r _hash filename; do
+            [ -n "${filename:-}" ] || continue
+            [[ "$filename" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Unsafe filename in SHA256SUMS: $filename"; exit 1; }
+            curl -fsSL "${base}/${filename}" -o "$filename"
+            count=$((count + 1))
+          done < SHA256SUMS
+          [ "$count" -eq 7 ] || { echo "::error::Expected 7 files in SHA256SUMS, found $count"; exit 1; }
+          sha256sum -c SHA256SUMS
+
+  verify-platform:
+    name: Link & smoke (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            os: linux
+            macos_arch: ''
+            run_native: 'true'
+          - platform: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            os: macos
+            macos_arch: arm64
+            run_native: 'true'
+          - platform: macos-x86_64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            os: macos
+            macos_arch: x86_64
+            run_native: 'false'
+          - platform: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            os: windows
+            macos_arch: ''
+            run_native: 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Download, verify SHA-256, and unpack platform archive
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          REPO: ${{ github.repository }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid release tag: $RELEASE_TAG"; exit 1; }
+          dl="$RUNNER_TEMP/dl"
+          dest="$RUNNER_TEMP/ffi"
+          mkdir -p "$dl" "$dest"
+          base="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+          curl -fsSL "${base}/SHA256SUMS" -o "$dl/SHA256SUMS"
+          archive=$(awk -v suffix="-${PLATFORM}." 'index($2, suffix) > 0 { print $2 }' "$dl/SHA256SUMS")
+          [ -n "$archive" ] || { echo "::error::No archive for ${PLATFORM} found in SHA256SUMS"; exit 1; }
+          line_count=$(printf '%s\n' "$archive" | wc -l | tr -d ' ')
+          [ "$line_count" -eq 1 ] || { echo "::error::Expected 1 archive for ${PLATFORM}, got ${line_count}"; exit 1; }
+          [[ "$archive" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Unsafe archive filename: $archive"; exit 1; }
+
+          curl -fsSL "${base}/${archive}" -o "$dl/$archive"
+          expected_hash=$(awk -v f="$archive" '$2 == f { print $1 }' "$dl/SHA256SUMS")
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual_hash=$(sha256sum "$dl/$archive" | awk '{print $1}')
+          else
+            actual_hash=$(shasum -a 256 "$dl/$archive" | awk '{print $1}')
+          fi
+          [ "$actual_hash" = "$expected_hash" ] || { echo "::error::SHA-256 mismatch for $archive"; exit 1; }
+
+          if [ "$TARGET_OS" = "windows" ]; then
+            ARCHIVE_PATH="$dl/$archive" DEST_DIR="$dest" pwsh -NoProfile -Command 'Expand-Archive -Path $env:ARCHIVE_PATH -DestinationPath $env:DEST_DIR -Force'
+          else
+            tar -xJf "$dl/$archive" -C "$dest"
+          fi
+          test -s "$dest/include/univer_exchange_import.h"
+          test -s "$dest/manifest.json"
+          cat "$dest/manifest.json"
+
+      - name: Generate synthetic XLSX smoke fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          py=$(command -v python3 || command -v python)
+          "$py" - << 'EOF'
+          import os, zipfile
+          out = os.path.join(os.environ["RUNNER_TEMP"], "mini.xlsx")
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+              z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+              z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+              z.writestr("xl/workbook.xml", '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+              z.writestr("xl/_rels/workbook.xml.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+              z.writestr("xl/worksheets/sheet1.xml", '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Hello</t></is></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>')
+          EOF
+
+      - name: Link Rust wrapper and run CSV & XLSX smoke tests
+        shell: bash
+        env:
+          UNIVER_EXCHANGE_IMPORT_LIB_DIR: ${{ runner.temp }}/ffi
+          TARGET: ${{ matrix.target }}
+          TARGET_OS: ${{ matrix.os }}
+          RUN_NATIVE: ${{ matrix.run_native }}
+        run: |
+          set -euo pipefail
+          if [ "$TARGET_OS" = "windows" ]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          elif [ "$TARGET_OS" = "macos" ]; then
+            export MACOSX_DEPLOYMENT_TARGET="13.0"
+          fi
+          if [ "$RUN_NATIVE" = "true" ]; then
+            cargo test --target "$TARGET" --all-targets
+            cargo run --target "$TARGET" --example smoke
+            cargo run --target "$TARGET" --example smoke -- "$RUNNER_TEMP/mini.xlsx"
+          else
+            cargo build --target "$TARGET" --example smoke
+            if [ "$TARGET_OS" = "macos" ] && arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+              arch -x86_64 "target/${TARGET}/debug/examples/smoke"
+              arch -x86_64 "target/${TARGET}/debug/examples/smoke" "$RUNNER_TEMP/mini.xlsx"
+            fi
+          fi
+
+      - name: Verify macOS Mach-O headers, zero bitcode, and C ABI symbol isolation
+        if: ${{ matrix.os == 'macos' }}
+        shell: bash
+        env:
+          MACOS_ARCH: ${{ matrix.macos_arch }}
+        run: |
+          set -euo pipefail
+          lib="$RUNNER_TEMP/ffi/libuniver_exchange_import_ffi.a"
+          otool_file="$RUNNER_TEMP/otool.txt"
+          otool -l "$lib" > "$otool_file"
+          if grep -Eq 'segname[[:space:]]+__LLVM\b|sectname[[:space:]]+__(bitcode|cmdline)\b' "$otool_file"; then
+            echo "::error::Residual LLVM bitcode section detected in $lib"
+            exit 1
+          fi
+          python3 - "$otool_file" << 'EOF'
+          import pathlib, re, sys
+          text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          matches = [tuple(int(x or 0) for x in m.groups()) for m in re.finditer(r"minos\s+(\d+)\.(\d+)(?:\.(\d+))?", text)]
+          assert matches, "No minos load commands found"
+          max_minos = max(matches)
+          assert max_minos <= (13, 0, 0), f"minos {max_minos} exceeds 13.0.0"
+          print(f"Verified macOS minos <= 13.0.0 (max={max_minos}, entries={len(matches)})")
+          EOF
+
+          cat > "$RUNNER_TEMP/c_abi_smoke.c" << 'EOF'
+          #include <stdio.h>
+          #include <stdint.h>
+          #include <string.h>
+          #include "univer_exchange_import.h"
+          /* Deliberately define symbols that would collide if FFI were not isolated */
+          void rust_eh_personality(void) {}
+          void ZSTD_createCCtx(void) {}
+          void pcre2_compile_8(void) {}
+          int main(void) {
+            uint32_t abi = univer_import_abi_version();
+            const char *name = "smoke.csv";
+            const char *csv = "name,value\nalpha,42\n";
+            UniverImportResult res = univer_import_bytes(
+              (const uint8_t *)name, strlen(name),
+              (const uint8_t *)csv, strlen(csv),
+              NULL, 0
+            );
+            printf("abi=%u status=%d payload_len=%zu\n", abi, res.status, res.payload_len);
+            univer_import_free(res);
+            return (abi == 1 && res.status == 0 && res.payload_len > 16) ? 0 : 1;
+          }
+          EOF
+          clang -arch "$MACOS_ARCH" -mmacosx-version-min=13.0 -Wl,-no_exported_symbols \
+            -I "$RUNNER_TEMP/ffi/include" "$RUNNER_TEMP/c_abi_smoke.c" "$lib" \
+            -lbz2 -llzma -o "$RUNNER_TEMP/c_abi_smoke"
+          if [ "$MACOS_ARCH" = "arm64" ]; then
+            "$RUNNER_TEMP/c_abi_smoke"
+          elif arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            arch -x86_64 "$RUNNER_TEMP/c_abi_smoke"
+          fi
