@@ -1,0 +1,11 @@
+[package]
+name = "univer-exchange-import"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Safe Rust wrapper and UWIR v1 decoder for Univer Office Import C ABI staticlib (wrapper is Apache-2.0; precompiled Release binaries are proprietary under LICENSE-BINARY)"
+repository = "https://github.com/dream-num/univer-exchange-import"
+publish = false
+
+[dependencies]

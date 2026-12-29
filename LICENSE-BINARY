@@ -1,0 +1,33 @@
+# Univer Exchange Import — Precompiled Binary License Terms
+
+Copyright (c) DreamNum (Univer). All rights reserved.
+
+## Scope & License Boundary
+
+This repository contains two distinct categories of materials governed by **different** license terms:
+
+1. **Open-Source Wrapper & Headers (`LICENSE` — Apache-2.0)**:
+   All source files committed directly to this Git repository — including the Rust wrapper crate (`Cargo.toml`, `build.rs`, `src/`), C ABI headers (`include/`), documentation, and CI scripts — are licensed under the **Apache License, Version 2.0** (see [`LICENSE`](./LICENSE)).
+
+2. **Precompiled Static Libraries (This File — Proprietary Binary License)**:
+   All precompiled static library archives (`libuniver_exchange_import_ffi.a`, `univer_exchange_import_ffi.lib`, release `.tar.xz`/`.zip` archives, and any other compiled binary artifacts) distributed via GitHub Releases of this repository ("**Precompiled Binaries**") are **closed-source proprietary software** owned by DreamNum. **The Apache-2.0 license in `LICENSE` does NOT apply to the Precompiled Binaries.**
+
+## Binary Usage & Redistribution Terms
+
+Subject to your compliance with these terms, DreamNum grants you a non-exclusive, worldwide, royalty-free, revocable license to:
+
+- Download, statically link, and execute the unmodified Precompiled Binaries solely for local Office document import functionality inside **Open Workspace Desktop** (`dream-num/openworkspace`) and other applications explicitly authorized by DreamNum; and
+- Redistribute the unmodified Precompiled Binaries only as statically linked components within compiled builds of such applications.
+
+## Restrictions
+
+Except to the extent expressly permitted by applicable law, you may **not**:
+
+- Reverse engineer, decompile, disassemble, or otherwise attempt to derive source code or underlying proprietary algorithms from the Precompiled Binaries;
+- Modify, patch, or create derivative binary libraries from the Precompiled Binaries;
+- Repackage, resell, or redistribute the Precompiled Binaries as a standalone SDK, library, or hosted conversion service; or
+- Remove or obscure any copyright, trademark, or proprietary notices associated with the Precompiled Binaries.
+
+## Disclaimer of Warranty & Limitation of Liability
+
+THE PRECOMPILED BINARIES ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL DREAMNUM BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE PRECOMPILED BINARIES.
