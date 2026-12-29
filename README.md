@@ -15,8 +15,8 @@ Each release tag `vX.Y.Z` ships 6 precompiled `staticlib` archives plus `univer_
 | --- | --- | --- | --- | --- |
 | `linux-x86_64` | `x86_64-unknown-linux-gnu` | `univer-exchange-import-vX.Y.Z-linux-x86_64.tar.xz` | glibc 2.35 (`ubuntu-22.04`), 3-symbol export whitelist | `libuniver_exchange_import_ffi.a` |
 | `linux-aarch64` | `aarch64-unknown-linux-gnu` | `univer-exchange-import-vX.Y.Z-linux-aarch64.tar.xz` | glibc 2.35 (`ubuntu-22.04`), 3-symbol export whitelist | `libuniver_exchange_import_ffi.a` |
-| `macos-aarch64` | `aarch64-apple-darwin` | `univer-exchange-import-vX.Y.Z-macos-aarch64.tar.xz` | macOS 13.0+, 3-symbol export whitelist | `libuniver_exchange_import_ffi.a` |
-| `macos-x86_64` | `x86_64-apple-darwin` | `univer-exchange-import-vX.Y.Z-macos-x86_64.tar.xz` | macOS 13.0+, 3-symbol export whitelist | `libuniver_exchange_import_ffi.a` |
+| `macos-aarch64` | `aarch64-apple-darwin` | `univer-exchange-import-vX.Y.Z-macos-aarch64.tar.xz` | macOS 13.0+, symbol-isolated staticlib | `libuniver_exchange_import_ffi.a` |
+| `macos-x86_64` | `x86_64-apple-darwin` | `univer-exchange-import-vX.Y.Z-macos-x86_64.tar.xz` | macOS 13.0+, symbol-isolated staticlib | `libuniver_exchange_import_ffi.a` |
 | `windows-x86_64` | `x86_64-pc-windows-msvc` | `univer-exchange-import-vX.Y.Z-windows-x86_64.zip` | MSVC `+crt-static` | `univer_exchange_import_ffi.lib` |
 | `windows-aarch64` | `aarch64-pc-windows-msvc` | `univer-exchange-import-vX.Y.Z-windows-aarch64.zip` | MSVC `+crt-static` | `univer_exchange_import_ffi.lib` |
 
@@ -137,7 +137,10 @@ Failures return `Err(ImportError::Ffi { status, error_json })`, where `error_jso
 
 ## C ABI v1 Surface (Non-Rust Consumers)
 
-Only 3 symbols are exported (see [`include/univer_exchange_import.h`](./include/univer_exchange_import.h)):
+The public C ABI surface consists of 3 entry symbols (see [`include/univer_exchange_import.h`](./include/univer_exchange_import.h)). Symbol isolation per platform:
+- **Linux**: only the 3 C ABI symbols are globally exported (`ld -r` + symbol whitelist).
+- **macOS**: intra-object symbols are localized and cross-object internal symbols are namespace-isolated under `___univer_ffi_*` (consumers linking with `-Wl,-no_exported_symbols` or an export list expose no internal symbols).
+- **Windows**: `rust_eh_personality` is isolated to prevent Rust host linker collisions (other internal C dependency symbols are not prefixed).
 
 - `uint32_t univer_import_abi_version(void)` — returns `1`.
 - `UniverImportResult univer_import_bytes(...)` — imports raw Office bytes into a UWIR v1 little-endian binary frame.
